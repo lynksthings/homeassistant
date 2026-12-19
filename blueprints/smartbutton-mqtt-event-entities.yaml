@@ -4,8 +4,9 @@ blueprint:
     Configure Smart Button with Event Entities.
   domain: automation
   author: Alex Soto Aguilera
+  source_url: https://raw.githubusercontent.com/lynksthings/homeassistant/main/blueprints/smartbutton-mqtt-event-entities.yaml
   homeassistant:
-    min_version: 2024.8.0
+    min_version: 2024.10.0
 
   input:
     event_entity:
@@ -36,23 +37,24 @@ blueprint:
       selector:
         action: {}
 
-trigger:
-  - platform: state
+# An event entity's state is the timestamp of its last event. Setting not_from/not_to
+# also makes the trigger ignore attribute-only updates.
+triggers:
+  - trigger: state
     entity_id: !input event_entity
+    not_from: [unavailable, unknown]
+    not_to: [unavailable, unknown]
 
-condition:
-  - condition: template
+# A real press has a fresh timestamp. A state restored on HA/Z2M restart or entity
+# reload keeps the old event's timestamp, so it is discarded here.
+conditions:
+  - alias: Fresh event (not a restored state)
+    condition: template
     value_template: >-
-      {{ trigger.from_state is not none and
-         trigger.to_state is not none and
-         trigger.from_state.state not in ['unavailable', 'unknown', 'none'] and
-         trigger.to_state.state not in ['unavailable', 'unknown', 'none'] and
-         trigger.from_state.state != trigger.to_state.state and
-         trigger.to_state.attributes.event_type is defined and
-         trigger.to_state.attributes.event_type not in [none, '', 'unknown'] and
-         (now() - trigger.to_state.last_updated).total_seconds() < 3 }}
+      {{ trigger.to_state is not none and
+         now().timestamp() - as_timestamp(trigger.to_state.state, 0) < 5 }}
 
-action:
+actions:
   - choose:
       - conditions:
           - condition: template
@@ -70,3 +72,4 @@ action:
         sequence: !input actions_hold
 
 mode: single
+max_exceeded: silent

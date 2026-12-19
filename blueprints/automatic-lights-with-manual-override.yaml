@@ -2,12 +2,13 @@ blueprint:
   name: Automatic lights with manual override (Restored Logic)
   description: >-
     Automatic lights using motion/presence sensors with smart manual override (Bypass).
-    Restored exact original logic for context filtering and presence checks.
+    A manual change (wall switch/button press, or a light changed physically) turns
+    the bypass on; changes made by Home Assistant automations are ignored.
   domain: automation
   author: Alex Soto Aguilera
   source_url: https://raw.githubusercontent.com/lynksthings/homeassistant/main/blueprints/automatic-lights-with-manual-override.yaml
   homeassistant:
-    min_version: 2024.8.0
+    min_version: 2024.10.0
 
   input:
     trigger_on_sensor:
@@ -58,6 +59,21 @@ blueprint:
           filter:
             domain: input_boolean
           multiple: false
+
+    manual_event_entities:
+      name: Manual Switch / Button Event Entities
+      description: >-
+        Event entities of the wall switches or buttons that control these lights
+        (e.g., `event.switch_office_action` of a ZBMINIR2 in detached relay mode).
+        A press on any of them turns the bypass on. Only needed when the lights are
+        toggled by another automation (detached relay mode), because that change looks
+        like an automation. Switches that cut power directly are detected without it.
+      default: []
+      selector:
+        entity:
+          filter:
+            domain: event
+          multiple: true
 
     bypass_auto_off_delay:
       name: Bypass Auto OFF Delay (Minutes)
@@ -183,6 +199,10 @@ blueprint:
             - label: Sunday
               value: sun
 
+trigger_variables:
+  bypass_entity: !input bypass_input_boolean
+  bypass_minutes: !input bypass_auto_off_delay
+
 triggers:
   - trigger: state
     entity_id: !input trigger_on_sensor
@@ -208,15 +228,20 @@ triggers:
     to: "off"
     id: lights_turn_off
 
+  # Wall switch / button pressed. An event entity's state is the event timestamp.
   - trigger: state
-    entity_id: !input bypass_input_boolean
-    from: "off"
-    to: "on"
-    id: bypass_state_change_to_on
-    for:
-      hours: 0
-      minutes: !input bypass_auto_off_delay
-      seconds: 0
+    entity_id: !input manual_event_entities
+    not_from: [unavailable, unknown]
+    not_to: [unavailable, unknown]
+    id: manual_press
+
+  # Bypass has been on for the delay. Unlike a state trigger with `for`, this also
+  # fires after an HA restart or automation reload (the delay counts from the restart).
+  - trigger: template
+    value_template: >-
+      {{ bypass_entity is string and is_state(bypass_entity, 'on') and
+         now() - states[bypass_entity].last_changed >= timedelta(minutes=bypass_minutes | int) }}
+    id: bypass_expired
 
   - trigger: state
     entity_id: !input bypass_input_boolean
@@ -225,8 +250,6 @@ triggers:
     id: bypass_state_change_to_off
 
 variables:
-  trigger_on_sensor: !input trigger_on_sensor
-  trigger_off_sensor: !input trigger_off_sensor
   include_bypass: !input include_bypass
   bypass_input_boolean: !input bypass_input_boolean
   include_sun: !input include_sun
@@ -236,32 +259,22 @@ variables:
   illuminance_sensor: !input illuminance_sensor
   illuminance_value: !input illuminance_value
   include_time: !input include_time
+  bypass_off: "{{ include_bypass == 'bypass_disabled' or is_state(bypass_input_boolean, 'off') }}"
 
 actions:
   - choose:
       # OPTION 1: TURN LIGHTS ON (Sensor triggered or Bypass turned off with presence)
       - conditions:
-          - condition: template
-            value_template: >-
-              {{
-                trigger.id == 'trigger_sensor_turn_on' or
-                (
-                  trigger.id == 'bypass_state_change_to_off' and
-                  include_bypass == 'bypass_enabled'
-                )
-              }}
+          - condition: trigger
+            id: [trigger_sensor_turn_on, bypass_state_change_to_off]
+          - "{{ bypass_off }}"
           - condition: state
             entity_id: !input lights
+            match: any
             state: "off"
           - condition: state
             entity_id: !input trigger_on_sensor
             state: "on"
-          - condition: template
-            value_template: >-
-              {{
-                include_bypass == 'bypass_disabled' or
-                states(bypass_input_boolean) == 'off'
-              }}
           # Environmental conditions (Sun, Illuminance, Time)
           - condition: template
             value_template: >-
@@ -291,66 +304,63 @@ actions:
 
       # OPTION 2: TURN LIGHTS OFF (Sensor cleared or Bypass turned off without presence)
       - conditions:
-          - condition: template
-            value_template: >-
-              {{
-                trigger.id == 'trigger_sensor_turn_off' or
-                (
-                  trigger.id == 'bypass_state_change_to_off' and
-                  include_bypass == 'bypass_enabled'
-                )
-              }}
+          - condition: trigger
+            id: [trigger_sensor_turn_off, bypass_state_change_to_off]
+          - "{{ bypass_off }}"
           - condition: state
             entity_id: !input lights
+            match: any
             state: "on"
           - condition: state
             entity_id: !input trigger_off_sensor
             state: "off"
-          - condition: template
-            value_template: >-
-              {{
-                include_bypass == 'bypass_disabled' or
-                states(bypass_input_boolean) == 'off'
-              }}
         sequence:
           - action: homeassistant.turn_off
             target:
               entity_id: !input lights
 
-      # OPTION 3: TURN BYPASS ON (Manual switch press detected)
+      # OPTION 3: TURN BYPASS ON (Manual change detected)
       - conditions:
-          - condition: template
-            value_template: "{{ include_bypass == 'bypass_enabled' }}"
-          - condition: template
-            value_template: "{{ states(bypass_input_boolean) == 'off' }}"
-          - condition: template
-            value_template: "{{ trigger.id in ['lights_turn_on', 'lights_turn_off'] }}"
-          - condition: template
-            value_template: >-
-              {{
-                trigger.to_state.context.user_id is none and
-                (
-                  trigger.to_state.context.parent_id is none or
-                  (trigger.id == 'lights_turn_off' and states(trigger_on_sensor) == 'on') or
-                  (trigger.id == 'lights_turn_on' and states(trigger_off_sensor) == 'off')
-                )
-              }}
+          - "{{ include_bypass == 'bypass_enabled' and is_state(bypass_input_boolean, 'off') }}"
+          - condition: or
+            conditions:
+              - alias: Wall switch / button pressed (fresh event, not a restored state)
+                condition: and
+                conditions:
+                  - condition: trigger
+                    id: manual_press
+                  - "{{ now().timestamp() - as_timestamp(trigger.to_state.state, 0) < 5 }}"
+              # Context: parent_id is set when an automation/script made the change,
+              # user_id when a user did it from the UI. Neither means the device changed
+              # on its own (physical switch, directly bound remote...).
+              # HA keeps reusing an entity's last context for 5 s
+              # (home-assistant/core#60302, still in place), so a physical change right
+              # after an automation/UI change inherits that context. It is still spotted
+              # because it carries the same context id as the previous state: a new
+              # action call always brings a new context.
+              - alias: Light changed physically
+                condition: and
+                conditions:
+                  - condition: trigger
+                    id: [lights_turn_on, lights_turn_off]
+                  - >-
+                    {{ (trigger.to_state.context.parent_id is none and
+                        trigger.to_state.context.user_id is none) or
+                       trigger.to_state.context.id == trigger.from_state.context.id }}
         sequence:
           - action: input_boolean.turn_on
             target:
               entity_id: !input bypass_input_boolean
 
-      # OPTION 4: TURN BYPASS OFF (Auto-timer expired)
+      # OPTION 4: TURN BYPASS OFF (Auto-timer expired; a bypass set from the UI is kept)
       - conditions:
-          - condition: template
-            value_template: "{{ include_bypass == 'bypass_enabled' }}"
           - condition: trigger
-            id: bypass_state_change_to_on
-          - condition: template
-            value_template: "{{ trigger.to_state.context.user_id is none }}"
+            id: bypass_expired
+          - "{{ include_bypass == 'bypass_enabled' and states[bypass_input_boolean].context.user_id is none }}"
         sequence:
           - action: input_boolean.turn_off
             target:
               entity_id: !input bypass_input_boolean
 
-mode: restart
+mode: queued
+max_exceeded: silent
